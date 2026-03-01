@@ -3,12 +3,9 @@ const express = require("express");
 const http = require("http");
 const { Server } = require("socket.io");
 const path = require("path");
-const mongoose = require("mongoose");
+const fs = require("fs/promises");
 const bcrypt = require("bcrypt");
 const session = require("express-session");
-const MongoStore = require("connect-mongo");
-
-const User = require("./models/User");
 
 const app = express();
 const server = http.createServer(app);
@@ -16,17 +13,33 @@ const io = new Server(server);
 
 // ====== CONFIG ======
 const PORT = process.env.PORT || 3000;
-const MONGO_URL = process.env.MONGO_URL || "mongodb://127.0.0.1:27017/quizbuzzer";
 const SESSION_SECRET = process.env.SESSION_SECRET || "change-this-secret";
+const DB_FILE = path.join(__dirname, "db.json");
 
-// ====== MONGO CONNECTION ======
-mongoose
-  .connect(MONGO_URL, {
-    useNewUrlParser: true,
-    useUnifiedTopology: true
-  })
-  .then(() => console.log("✅ MongoDB connected"))
-  .catch((err) => console.error("MongoDB error:", err));
+// ====== FILE DB HELPERS ======
+async function ensureDbFile() {
+  try {
+    await fs.access(DB_FILE);
+  } catch {
+    await fs.writeFile(DB_FILE, JSON.stringify({ users: [] }, null, 2));
+  }
+}
+
+async function readDb() {
+  await ensureDbFile();
+  const raw = await fs.readFile(DB_FILE, "utf8");
+  const parsed = JSON.parse(raw || "{}");
+  if (!Array.isArray(parsed.users)) parsed.users = [];
+  return parsed;
+}
+
+async function writeDb(db) {
+  await fs.writeFile(DB_FILE, JSON.stringify(db, null, 2));
+}
+
+function generateId() {
+  return Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
+}
 
 // ====== MIDDLEWARE ======
 app.use(express.json());
@@ -36,7 +49,6 @@ const sessionMiddleware = session({
   secret: SESSION_SECRET,
   resave: false,
   saveUninitialized: false,
-  store: MongoStore.create({ mongoUrl: MONGO_URL }),
   cookie: {
     maxAge: 1000 * 60 * 60 * 24 // 1 day
   }
@@ -59,9 +71,26 @@ app.get("/admin.html", ensureAuth, (req, res) => {
   res.sendFile(path.join(__dirname, "public", "admin.html"));
 });
 
-// Root: go to login page
+// Root route
 app.get("/", (req, res) => {
+  if (req.session.userId) {
+    return res.redirect("/admin.html");
+  }
   res.sendFile(path.join(__dirname, "public", "login.html"));
+});
+
+app.get("/login.html", (req, res) => {
+  if (req.session.userId) {
+    return res.redirect("/admin.html");
+  }
+  res.sendFile(path.join(__dirname, "public", "login.html"));
+});
+
+app.get("/signup.html", (req, res) => {
+  if (req.session.userId) {
+    return res.redirect("/admin.html");
+  }
+  res.sendFile(path.join(__dirname, "public", "signup.html"));
 });
 
 // serve other static files (team.html, css, js, etc.)
@@ -78,7 +107,8 @@ app.post("/signup", async (req, res) => {
       return res.status(400).send("Email and password required");
     }
 
-    const existing = await User.findOne({ email });
+    const db = await readDb();
+    const existing = db.users.find((u) => u.email === email);
     if (existing) {
       return res.send(`
         <script>
@@ -89,9 +119,17 @@ app.post("/signup", async (req, res) => {
     }
 
     const hashed = await bcrypt.hash(password, 10);
-    const user = await User.create({ email, password: hashed });
+    const user = {
+      id: generateId(),
+      email,
+      password: hashed,
+      createdAt: new Date().toISOString()
+    };
 
-    req.session.userId = user._id;
+    db.users.push(user);
+    await writeDb(db);
+
+    req.session.userId = user.id;
     res.redirect("/admin.html");
   } catch (err) {
     console.error("Signup error:", err);
@@ -104,7 +142,8 @@ app.post("/login", async (req, res) => {
   try {
     const { email, password } = req.body;
 
-    const user = await User.findOne({ email });
+    const db = await readDb();
+    const user = db.users.find((u) => u.email === email);
     if (!user) {
       return res.send(`
         <script>
@@ -124,7 +163,7 @@ app.post("/login", async (req, res) => {
       `);
     }
 
-    req.session.userId = user._id;
+    req.session.userId = user.id;
     res.redirect("/admin.html");
   } catch (err) {
     console.error("Login error:", err);
@@ -140,20 +179,9 @@ app.get("/logout", (req, res) => {
 });
 
 // ====== BUZZER STATE (GLOBAL FOR NOW) ======
-// (Later we can make this per-user)
-
 const teams = {}; // { tid: { id, name, color } }
-let ranked = [];  // [{ teamId, teamName, color, position }]
+let ranked = []; // [{ teamId, teamName, color, position }]
 let questionActive = false;
-
-// Helpers
-function generateId() {
-  return (
-    Date.now().toString(36) +
-    "-" +
-    Math.random().toString(36).slice(2, 8)
-  );
-}
 
 function emitTeamListUpdate() {
   io.emit("teamListUpdate", teams);
@@ -168,7 +196,6 @@ app.get("/health", (req, res) => res.json({ ok: true }));
 
 // ====== SOCKET.IO ======
 io.use((socket, next) => {
-  // Share express-session with socket if needed later
   sessionMiddleware(socket.request, {}, next);
 });
 
@@ -268,6 +295,13 @@ io.on("connection", (socket) => {
 });
 
 // ====== START SERVER ======
-server.listen(PORT, () => {
-  console.log(`Server listening on port ${PORT}`);
-});
+ensureDbFile()
+  .then(() => {
+    server.listen(PORT, () => {
+      console.log(`Server listening on port ${PORT}`);
+    });
+  })
+  .catch((err) => {
+    console.error("Failed to initialize file database:", err);
+    process.exit(1);
+  });
